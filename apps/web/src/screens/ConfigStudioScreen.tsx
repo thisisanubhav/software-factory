@@ -13,7 +13,7 @@ import type {
   ConfigTestFilterResponse,
   ConfigValidateResponse,
 } from "@agentrail/contracts";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "../components/ui/empty-state.tsx";
 import { Skeleton } from "../components/ui/skeleton.tsx";
 import type {
@@ -24,15 +24,18 @@ import type {
 } from "../data/config-rehearse.ts";
 import { useFactory } from "../data/react.tsx";
 import {
+  atomicRenameError,
+  builderEntry,
   buildPromoteConfigPatch,
   defaultRouterDraft,
   freeRouterName,
   groupConfigTree,
-  modelRouterName,
   newAgentTemplate,
   newBenchmarkTemplate,
+  newRouterCollisionError,
   parseRouterDraft,
   type RouterFormDraft,
+  type RouterOrigin,
   serializeRouterDraft,
 } from "../model/config-studio.ts";
 import "../styles/studio-benchmarks.css";
@@ -258,11 +261,14 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
   const [routerDraft, setRouterDraft] = useState<RouterFormDraft>(() =>
     defaultRouterDraft("coding-tier"),
   );
-  // What the Model Router Builder is editing: a router that was opened (its path is pinned, so a
-  // field edit can never retarget another file), a router being created (its path still follows
-  // the name field), or nothing — the open document is not a router, so the Builder is refused.
-  // Tree membership alone cannot tell these apart: a benchmark is in the tree too (#503).
-  const [routerBinding, setRouterBinding] = useState<"opened" | "new" | null>(null);
+  // Where the Builder's draft came from: a router opened from a file (path pinned, original name
+  // remembered so a rename is detectable), a router being created (path follows the name), or
+  // nothing. Whether the *current* editor content can enter the Builder is decided afresh by
+  // `builderEntry`, so a document repaired in the code tab is no longer stuck (#503).
+  const [routerOrigin, setRouterOrigin] = useState<RouterOrigin>(null);
+  // Identifies the latest document load, so a slow read that resolves after the user has moved on
+  // (or created/promoted a file) cannot overwrite what is now on screen.
+  const latestLoad = useRef(0);
   const [validation, setValidation] = useState<ConfigValidateResponse | null>(null);
   const [saveMode, setSaveMode] = useState<ConfigSaveMode>("atomic");
   const [prBranch, setPrBranch] = useState("");
@@ -303,17 +309,20 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
     const openedDraft = parseRouterDraft(text);
     if (openedDraft) {
       setRouterDraft(openedDraft);
-      setRouterBinding("opened");
+      setRouterOrigin({ kind: "opened", path, name: openedDraft.name });
     } else {
-      // Not a router: refuse the Builder rather than leave a stale draft editable over this file.
-      setRouterBinding(null);
+      // Not an editable router (another kind, invalid YAML, or data the form can't keep): clear the
+      // origin and leave the code tab. The Builder tab stays clickable so a repair can re-enter it.
+      setRouterOrigin(null);
       setTab((current) => (current === "router-form" ? "code" : current));
     }
   }, []);
 
   async function openFile(path: string) {
     if (!studio) return;
+    const loadId = ++latestLoad.current;
     const res = await studio.readFile(path);
+    if (loadId !== latestLoad.current) return; // A newer load started while this read was in flight.
     if (!res.ok) {
       setError(res.error);
       return;
@@ -324,16 +333,19 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
     setSaveError(null);
   }
 
-  /** Enters the Builder from the current editor text, so unsaved YAML edits are not discarded. */
+  /**
+   * Opens the Builder for the current editor text. `builderEntry` rechecks the live content, so a
+   * router repaired in the code tab can enter even if it opened invalid, and gives a specific
+   * reason when it can't (not a router, invalid YAML, path retargeted, or data the form can't keep).
+   */
   function enterRouterForm() {
-    const draft = parseRouterDraft(content);
-    if (!draft) {
-      setError(
-        "The Model Router Builder can only edit a valid ModelRouter document. Fix the YAML in the editor first.",
-      );
+    const entry = builderEntry({ content, activePath, origin: routerOrigin });
+    if (!entry.ok) {
+      setError(entry.reason);
       return;
     }
-    setRouterDraft(draft);
+    setRouterDraft(entry.draft);
+    setRouterOrigin(entry.origin);
     setError(null);
     setTab("router-form");
   }
@@ -359,6 +371,9 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
   useEffect(() => {
     if (!studio) return;
     let cancelled = false;
+    // Claim this as the latest load before any await, so a file the user opens (or creates) while
+    // the initial read is in flight is not overwritten when that read resolves.
+    const loadId = ++latestLoad.current;
     void studio.tree().then(async (res) => {
       if (cancelled) return;
       if (!res.ok) {
@@ -373,7 +388,7 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
           res.value.entries[0]?.path;
         if (preferred) {
           const loaded = await studio.readFile(preferred);
-          if (!cancelled && loaded.ok) {
+          if (!cancelled && loaded.ok && loadId === latestLoad.current) {
             applyDocument(loaded.value.path, loaded.value.content);
           }
         }
@@ -392,8 +407,13 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
       label: variantId || "Benchmark winner",
       ...(kind === "router" ? { router: target } : { model: target }),
     });
+    // A promoted router is a new file. Binding it "new" (not "opened") runs the collision guard on
+    // save, so the stock promotion template can't silently overwrite an existing router. Claim the
+    // latest load so a pending initial read can't clobber the promoted content.
+    latestLoad.current++;
     setActivePath(patch.path);
     setContent(patch.content);
+    setRouterOrigin(patch.path.startsWith("routers/") ? { kind: "new" } : null);
     setDirty(true);
     setTab("code");
   }, [promote]);
@@ -453,29 +473,29 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
 
   async function handleSave() {
     if (!studio || !activePath) return;
-    // A router being created must not land on a file that already exists: an atomic apply would
-    // overwrite that router, and a PR proposal would ask to update it instead of adding this one.
-    // Renaming the draft (or opening the existing file) resolves it (#503 review).
-    if (routerBinding === "new" && (tree?.entries ?? []).some((e) => e.path === activePath)) {
-      setSaveError(
-        `.factory/${activePath} already exists. Rename this router before saving, or open that file to edit it.`,
-      );
+    // A router being created must not land on a path — or an identity — that already exists: an
+    // atomic apply would overwrite that router, and a PR proposal would ask to update it instead of
+    // adding this one. This tree check is early feedback only; it cannot close the window in which
+    // another session creates the file between load and save (see #508 review, tracked separately).
+    const collision = newRouterCollisionError({
+      origin: routerOrigin,
+      activePath,
+      content,
+      entries: tree?.entries ?? [],
+    });
+    if (collision) {
+      setSaveError(collision);
       return;
     }
     // Renaming an opened router cannot be applied atomically: `applyConfig` writes it to
-    // routers/<new name>.yaml by its identity and leaves the original file behind as an orphan,
-    // while the screen reloads the old path and shows the old name — so the rename silently
-    // vanishes (#503 review). Block it with a clear message; a PR proposal (human-reviewed) is
-    // still allowed, and rename-in-place is tracked as a follow-up.
-    if (routerBinding === "opened" && saveMode === "atomic") {
-      const renamedTo = modelRouterName(content);
-      const stem = activePath.replace(/^.*\//, "").replace(/\.ya?ml$/i, "");
-      if (renamedTo && renamedTo !== stem) {
-        setSaveError(
-          `Atomic apply can't rename a router yet: it would create .factory/routers/${renamedTo}.yaml and leave ${activePath} behind. Use "Propose as PR" to review the move, or keep the name "${stem}".`,
-        );
-        return;
-      }
+    // routers/<new name>.yaml by its identity (compared against the name the router had when it was
+    // opened, not its filename), leaves the original behind as an orphan, and the screen reloads
+    // the old path — so the rename silently vanishes. A PR proposal (human-reviewed) is still
+    // allowed; rename-in-place via atomic apply is a follow-up on the apply contract.
+    const rename = atomicRenameError({ origin: routerOrigin, saveMode, content });
+    if (rename) {
+      setSaveError(rename);
+      return;
     }
     setBusy(true);
     setSaveError(null);
@@ -537,6 +557,8 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
   }
 
   function createNewFile(kind: "router" | "agent" | "benchmark") {
+    // Starting a new file invalidates any in-flight read, so a slow load can't clobber it.
+    latestLoad.current++;
     if (kind === "router") {
       const draft = defaultRouterDraft(
         freeRouterName(
@@ -548,19 +570,19 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
       setActivePath(`routers/${draft.name}.yaml`);
       setContent(serializeRouterDraft(draft));
       setDirty(true);
-      setRouterBinding("new");
+      setRouterOrigin({ kind: "new" });
       setTab("router-form");
     } else if (kind === "agent") {
       setActivePath("agents/reviewer.md");
       setContent(newAgentTemplate("reviewer", "coding-tier"));
       setDirty(true);
-      setRouterBinding(null);
+      setRouterOrigin(null);
       setTab("code");
     } else {
       setActivePath("benchmarks/issue-to-pr-bench.yaml");
       setContent(newBenchmarkTemplate("issue-to-pr-bench"));
       setDirty(true);
-      setRouterBinding(null);
+      setRouterOrigin(null);
       setTab("code");
     }
     setValidation(null);
@@ -568,14 +590,15 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
   }
 
   function syncRouterDraft(next: RouterFormDraft) {
-    // A document that is not a router never accepts Builder edits: writing router YAML under, say,
-    // a benchmark's path would propose that benchmark be replaced by a router (#503).
-    if (routerBinding === null) return;
+    // Edits only apply while the Builder has a router origin. An opened router must also still be at
+    // the path it was opened from — if the code-tab path was retargeted, refuse, so the draft can't
+    // be written over a different file (#503 review).
+    if (routerOrigin === null) return;
+    if (routerOrigin.kind === "opened" && routerOrigin.path !== activePath) return;
     setRouterDraft(next);
-    // An opened router keeps its own path, so a field edit can never retarget — and overwrite —
-    // another file such as routers/coding-tier.yaml. Only a router being created still follows the
-    // name field as it is typed.
-    if (routerBinding === "new") {
+    // Only a router being created follows the name field as it is typed; an opened router keeps its
+    // pinned path (a rename is caught at save time instead).
+    if (routerOrigin.kind === "new") {
       setActivePath(`routers/${next.name.trim() || "custom-router"}.yaml`);
     }
     setContent(serializeRouterDraft(next));
@@ -654,12 +677,7 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
                 role="tab"
                 className="sf-studio__tab"
                 data-active={tab === "router-form"}
-                disabled={routerBinding === null}
-                title={
-                  routerBinding === null
-                    ? "Open a model router to use the Builder"
-                    : "Edit this router as a form"
-                }
+                title="Edit the open model router as a form"
                 onClick={enterRouterForm}
               >
                 Model Router Builder
@@ -711,7 +729,7 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
             </div>
           )}
 
-          {tab === "router-form" && routerBinding !== null && (
+          {tab === "router-form" && routerOrigin !== null && (
             <div className="sf-studio__form">
               <div className="sf-studio__grid2">
                 <div className="sf-studio__field">

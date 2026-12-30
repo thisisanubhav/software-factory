@@ -3,7 +3,7 @@
  * Zero React/DOM imports so unit tests run identically under Node 24 Vitest and Bun.
  */
 import type { ConfigFileCategory, ConfigTreeEntry } from "@agentrail/contracts";
-import { parse as parseYaml } from "yaml";
+import { parseDocument, parse as parseYaml, visit } from "yaml";
 
 export interface RouterRuleDraft {
   id: string;
@@ -121,7 +121,10 @@ export function serializeRouterDraft(draft: RouterFormDraft): string {
     `  name: ${draft.name.trim() || "custom-router"}`,
   ];
   if (draft.description.trim()) {
-    lines.push(`  description: ${yamlStr(draft.description.trim())}`);
+    // Emit the value as it was, not trimmed: a router whose description or prompt carries meaningful
+    // whitespace (a `|` block scalar keeps a trailing newline) must round-trip so the Builder, which
+    // refuses anything it cannot reproduce, still accepts it.
+    lines.push(`  description: ${yamlStr(draft.description)}`);
   }
   lines.push("spec:");
   lines.push(`  strategy: ${draft.strategy}`);
@@ -144,9 +147,9 @@ export function serializeRouterDraft(draft: RouterFormDraft): string {
     for (const rule of cleanRules) {
       lines.push(`    - id: ${rule.id.trim()}`);
       if (rule.description.trim()) {
-        lines.push(`      description: ${yamlStr(rule.description.trim())}`);
+        lines.push(`      description: ${yamlStr(rule.description)}`);
       }
-      lines.push(`      when: ${yamlStr(rule.when.trim())}`);
+      lines.push(`      when: ${yamlStr(rule.when)}`);
       lines.push("      target:");
       lines.push(`        model: ${rule.model.trim()}`);
       if (rule.harness.trim()) lines.push(`        harness: ${rule.harness.trim()}`);
@@ -155,7 +158,9 @@ export function serializeRouterDraft(draft: RouterFormDraft): string {
   if (draft.strategy === "classifier") {
     lines.push("  classifier:");
     lines.push(`    model: ${draft.classifierModel.trim() || "openai/gpt-4.1-mini"}`);
-    lines.push(`    prompt: ${yamlStr(draft.classifierPrompt.trim() || "Classify complexity.")}`);
+    lines.push(
+      `    prompt: ${yamlStr(draft.classifierPrompt.trim() ? draft.classifierPrompt : "Classify complexity.")}`,
+    );
     lines.push(`    timeout: ${draft.classifierTimeout.trim() || "5s"}`);
     lines.push(
       `    max_tokens: ${Number.isFinite(draft.classifierMaxTokens) ? draft.classifierMaxTokens : 128}`,
@@ -262,6 +267,9 @@ export function parseRouterDraft(text: string): RouterFormDraft | null {
   // every value present in the document survives the round-trip, so such routers stay in the code
   // editor (#503). Fields the serializer *adds* (an omitted `timeout`'s documented default, say) are
   // not a loss, so they don't disqualify the router.
+  // The serializer cannot keep YAML comments, so a commented router would lose them on the first
+  // edit — exactly the data loss #503 is about. Refuse those too; they stay in the code editor.
+  if (documentHasComments(text)) return null;
   let roundTrip: unknown;
   try {
     roundTrip = parseYaml(serializeRouterDraft(draft));
@@ -269,6 +277,36 @@ export function parseRouterDraft(text: string): RouterFormDraft | null {
     return null;
   }
   return preserves(doc, roundTrip) ? draft : null;
+}
+
+/** True when the document carries any YAML comment, which the form serializer would drop. */
+function documentHasComments(text: string): boolean {
+  let doc: ReturnType<typeof parseDocument>;
+  try {
+    doc = parseDocument(text);
+  } catch {
+    return false;
+  }
+  if (doc.commentBefore || doc.comment) return true;
+  let found = false;
+  visit(doc, {
+    Node(_key, node) {
+      if (node.commentBefore || node.comment) {
+        found = true;
+        return visit.BREAK;
+      }
+      return undefined;
+    },
+    Pair(_key, pair) {
+      const p = pair as { comment?: string; commentBefore?: string };
+      if (p.comment || p.commentBefore) {
+        found = true;
+        return visit.BREAK;
+      }
+      return undefined;
+    },
+  });
+  return found;
 }
 
 /** True when every value present in `source` survives unchanged in `result` (extra keys allowed). */
@@ -305,6 +343,101 @@ export function modelRouterName(text: string): string | null {
   const root = asRecord(doc);
   if (root.kind !== "ModelRouter") return null;
   return asString(asRecord(root.metadata).name).trim() || null;
+}
+
+/**
+ * What the Router Builder is editing: a router opened from a file (its path is pinned and its
+ * original identity name is remembered, so a field edit can't retarget another file and a rename
+ * is detectable), a router being created (its path follows the name field), or nothing. Kept
+ * separate from "can the current content enter the Builder", which `builderEntry` decides afresh.
+ */
+export type RouterOrigin = { kind: "opened"; path: string; name: string } | { kind: "new" } | null;
+
+export type BuilderEntry =
+  | {
+      ok: true;
+      draft: RouterFormDraft;
+      origin: { kind: "opened"; path: string; name: string } | { kind: "new" };
+    }
+  | { ok: false; reason: string };
+
+/**
+ * Decides whether the Model Router Builder can open the current editor content, and with what
+ * origin. Pure, so the screen's gating is unit-tested without a DOM. It rechecks the live content
+ * each call, so a router repaired in the code editor can enter even if it opened invalid, and it
+ * refuses a document whose path was retargeted away from the opened router (#503 review).
+ */
+export function builderEntry(args: {
+  content: string;
+  activePath: string;
+  origin: RouterOrigin;
+}): BuilderEntry {
+  const { content, activePath, origin } = args;
+  if (!activePath.startsWith("routers/")) {
+    return { ok: false, reason: "Only a file under routers/ can use the Model Router Builder." };
+  }
+  if (origin?.kind === "opened" && origin.path !== activePath) {
+    return {
+      ok: false,
+      reason:
+        "The editor path no longer matches the opened router. Reopen the router to edit it in the Builder.",
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = parseYaml(content);
+  } catch {
+    return { ok: false, reason: "Fix the YAML in the editor before opening the Builder." };
+  }
+  if (asRecord(parsed).kind !== "ModelRouter") {
+    return { ok: false, reason: "This document is not a ModelRouter." };
+  }
+  const draft = parseRouterDraft(content);
+  if (!draft) {
+    return {
+      ok: false,
+      reason:
+        "This router uses settings the Builder can't edit yet (comments, metadata labels, or a classifier route description). Edit it in the code tab.",
+    };
+  }
+  return {
+    ok: true,
+    draft,
+    origin: origin ?? { kind: "opened", path: activePath, name: draft.name },
+  };
+}
+
+/** An error message when an atomic save would rename (and orphan) an opened router, else null. */
+export function atomicRenameError(args: {
+  origin: RouterOrigin;
+  saveMode: string;
+  content: string;
+}): string | null {
+  const { origin, saveMode, content } = args;
+  if (origin?.kind !== "opened" || saveMode !== "atomic") return null;
+  const current = modelRouterName(content);
+  if (current && current !== origin.name) {
+    return `Atomic apply can't rename a router yet: it would create .factory/routers/${current}.yaml and leave ${origin.path} behind. Use "Propose as PR" to review the move, or keep the name "${origin.name}".`;
+  }
+  return null;
+}
+
+/** An error message when creating a new router whose path or identity already exists, else null. */
+export function newRouterCollisionError(args: {
+  origin: RouterOrigin;
+  activePath: string;
+  content: string;
+  entries: readonly ConfigTreeEntry[];
+}): string | null {
+  const { origin, activePath, content, entries } = args;
+  if (origin?.kind !== "new") return null;
+  const name = modelRouterName(content);
+  const clash = entries.find(
+    (e) => e.path === activePath || (name !== null && e.category === "routers" && e.name === name),
+  );
+  return clash
+    ? `.factory/${clash.path} already exists. Rename this router before saving, or open that file to edit it.`
+    : null;
 }
 
 /**

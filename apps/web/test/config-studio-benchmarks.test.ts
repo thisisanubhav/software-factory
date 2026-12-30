@@ -7,12 +7,16 @@ import {
   variantDeltaVsBaseline,
 } from "../src/model/benchmarks.ts";
 import {
+  atomicRenameError,
+  builderEntry,
   buildPromoteConfigPatch,
   defaultRouterDraft,
   freeRouterName,
   groupConfigTree,
   modelRouterName,
+  newRouterCollisionError,
   parseRouterDraft,
+  type RouterOrigin,
   serializeRouterDraft,
 } from "../src/model/config-studio.ts";
 
@@ -37,8 +41,7 @@ describe("Config Studio pure model & fixture client", () => {
 
   // #503: the Router Form must reflect the router that's open, not a stock template.
   it("parses an open ModelRouter into the form draft", () => {
-    const open = `# Owned by the platform team.
-apiVersion: factory/v1beta1
+    const open = `apiVersion: factory/v1beta1
 kind: ModelRouter
 metadata:
   name: coding-tier
@@ -114,6 +117,38 @@ spec:
     // The form drops a classifier route's description, so this router stays in the code editor too.
     expect(parseRouterDraft(routeDescription)).toBeNull();
 
+    // Comments can't survive the form serializer either — that is the data loss #503 is about.
+    const commented = `# Owned by the platform team
+apiVersion: factory/v1beta1
+kind: ModelRouter
+metadata: { name: documented }
+spec:
+  strategy: rules
+  default: { model: anthropic/claude-sonnet-4-5 } # keep the cheap default
+  rules:
+    - id: r1
+      when: "true"
+      target: { model: anthropic/claude-opus-4-5 }
+`;
+    expect(parseRouterDraft(commented)).toBeNull();
+
+    // A block-scalar prompt (its trailing newline) still round-trips, so such a router binds.
+    const blockPrompt = `apiVersion: factory/v1beta1
+kind: ModelRouter
+metadata: { name: triage }
+spec:
+  strategy: classifier
+  default: { model: anthropic/claude-sonnet-4-5 }
+  classifier:
+    model: openai/gpt-4.1-mini
+    prompt: |
+      Classify the task complexity.
+    routes:
+      - label: simple
+        target: { model: openai/gpt-4.1-mini }
+`;
+    expect(parseRouterDraft(blockPrompt)).not.toBeNull();
+
     // A router the form fully represents still binds, even though it omits timeout/max_tokens.
     const representable = `apiVersion: factory/v1beta1
 kind: ModelRouter
@@ -185,6 +220,120 @@ spec:
     expect(modelRouterName("kind: BenchmarkSuite\nmetadata: { name: x }\n")).toBeNull();
     expect(modelRouterName(":::not yaml:::\n  - [")).toBeNull();
     expect(modelRouterName("kind: ModelRouter\nmetadata: {}\n")).toBeNull();
+  });
+
+  // #503 review: the Builder's entry gate is a pure function so it can be tested without a DOM.
+  it("decides Builder entry from the live content, with a specific reason when it refuses", () => {
+    const router =
+      "kind: ModelRouter\nmetadata: { name: r }\nspec:\n  strategy: rules\n  default: { model: m }\n  rules: [{ id: a, when: 'true', target: { model: m } }]\n";
+    const opened: RouterOrigin = { kind: "opened", path: "routers/r.yaml", name: "r" };
+
+    // A valid router under routers/ enters and keeps the opened origin (so the rename guard still
+    // compares against the original name).
+    const ok = builderEntry({ content: router, activePath: "routers/r.yaml", origin: opened });
+    expect(ok.ok).toBe(true);
+    if (ok.ok) expect(ok.origin).toEqual(opened);
+
+    // A router opened invalid (origin null) can still enter once repaired — this is the repair case.
+    const repaired = builderEntry({ content: router, activePath: "routers/r.yaml", origin: null });
+    expect(repaired.ok).toBe(true);
+    if (repaired.ok)
+      expect(repaired.origin).toEqual({ kind: "opened", path: "routers/r.yaml", name: "r" });
+
+    // Each refusal names its cause rather than the generic "fix the YAML".
+    expect(
+      builderEntry({ content: router, activePath: "agents/x.md", origin: null }),
+    ).toMatchObject({
+      ok: false,
+    });
+    expect(
+      builderEntry({ content: router, activePath: "routers/other.yaml", origin: opened }).ok,
+    ).toBe(false); // path retargeted away from the opened router
+    expect(builderEntry({ content: ":::bad", activePath: "routers/r.yaml", origin: null }).ok).toBe(
+      false,
+    );
+    expect(
+      builderEntry({
+        content: "kind: BenchmarkSuite\nmetadata: { name: b }\n",
+        activePath: "routers/r.yaml",
+        origin: null,
+      }).ok,
+    ).toBe(false);
+  });
+
+  // #503 review: atomic apply can't rename an opened router, compared against the name it had when
+  // opened (not its filename, so a router whose name differs from its file still saves in place).
+  it("blocks an atomic rename of an opened router, by original name", () => {
+    const opened: RouterOrigin = {
+      kind: "opened",
+      path: "routers/team-routing.yaml",
+      name: "coding-tier",
+    };
+    const same = "kind: ModelRouter\nmetadata: { name: coding-tier }\n";
+    const renamed = "kind: ModelRouter\nmetadata: { name: renamed }\n";
+    // Editing without changing the name is allowed even though name !== filename.
+    expect(atomicRenameError({ origin: opened, saveMode: "atomic", content: same })).toBeNull();
+    // Changing the name is blocked for atomic apply, but allowed via a PR.
+    expect(atomicRenameError({ origin: opened, saveMode: "atomic", content: renamed })).toContain(
+      "rename",
+    );
+    expect(atomicRenameError({ origin: opened, saveMode: "pr", content: renamed })).toBeNull();
+    // A new router or a non-router context never triggers the rename guard.
+    expect(
+      atomicRenameError({ origin: { kind: "new" }, saveMode: "atomic", content: renamed }),
+    ).toBeNull();
+    expect(atomicRenameError({ origin: null, saveMode: "atomic", content: renamed })).toBeNull();
+  });
+
+  // #503 review: a new router must not collide with an existing path or identity (early feedback;
+  // the server still owns the create-only race).
+  it("blocks a new router that collides by path or by identity name", () => {
+    const entries = [
+      {
+        path: "routers/coding-tier.yaml",
+        category: "routers" as const,
+        name: "coding-tier",
+        format: "yaml" as const,
+        digest: "x" as never,
+        sizeBytes: 1,
+      },
+    ];
+    const content = "kind: ModelRouter\nmetadata: { name: coding-tier }\n";
+    // Same identity name, even if the new file's path differs, is a collision.
+    expect(
+      newRouterCollisionError({
+        origin: { kind: "new" },
+        activePath: "routers/new.yaml",
+        content,
+        entries,
+      }),
+    ).toContain("already exists");
+    // Same path is a collision too.
+    expect(
+      newRouterCollisionError({
+        origin: { kind: "new" },
+        activePath: "routers/coding-tier.yaml",
+        content: "kind: ModelRouter\nmetadata: { name: fresh }\n",
+        entries,
+      }),
+    ).toContain("already exists");
+    // A free name/path, and the opened/null cases, do not collide.
+    expect(
+      newRouterCollisionError({
+        origin: { kind: "new" },
+        activePath: "routers/fresh.yaml",
+        content: "kind: ModelRouter\nmetadata: { name: fresh }\n",
+        entries,
+      }),
+    ).toBeNull();
+    expect(
+      newRouterCollisionError({
+        origin: null,
+        activePath: "routers/coding-tier.yaml",
+        content,
+        entries,
+      }),
+    ).toBeNull();
   });
 
   // #503 review: "+ Router" must not start on a path that already exists, or saving would
